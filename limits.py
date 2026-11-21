@@ -39,7 +39,12 @@ LABELS = {
     "seven_day_sonnet": "This week, Sonnet",
     "seven_day_oauth_apps": "This week, apps",
 }
-_cache = {"at": 0.0, "data": None}
+_cache = {"at": 0.0, "data": None, "good": None}
+# Never call Claude more often than this, whatever asks (page loads, Refresh,
+# waking from sleep). After an HTTP 429 we wait as long as Retry-After says,
+# or back off exponentially (2, 4, 8 ... up to 30 minutes) when it doesn't.
+MIN_INTERVAL = 60
+_backoff = {"until": 0.0, "step": 0}
 _lock = threading.Lock()
 
 
@@ -49,9 +54,9 @@ def _mode():
 
 def _ttl():
     try:
-        return max(15, int(os.environ.get("USAGE_MONITOR_LIMITS_TTL") or 60))
+        return max(MIN_INTERVAL, int(os.environ.get("USAGE_MONITOR_LIMITS_TTL") or 300))
     except ValueError:
-        return 60
+        return 300
 
 
 def _token_from(blob):
@@ -122,14 +127,42 @@ def _from_claude():
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            _note_429(e.headers.get("Retry-After"))
+            return {"source": "claude", "limits": [], "rate_limited": True,
+                    "error": "Claude asked the monitor to check less often (HTTP 429). " + _wait_text()}
         msg = ("Your Claude Code sign-in has expired. Run Claude Code once to renew it."
                if e.code in (401, 403) else f"Claude's usage service returned HTTP {e.code}.")
         return {"source": "claude", "limits": [], "error": msg}
     except Exception as e:
         return {"source": "claude", "limits": [], "error": f"Couldn't reach Claude's usage service ({e.__class__.__name__})."}
+    _backoff.update(until=0.0, step=0)
     bars = parse(data)
     return {"source": "claude", "limits": bars,
             "error": None if bars else "Claude didn't report any usage limits for this account."}
+
+
+def _note_429(retry_after):
+    """Remember not to call again until Claude says it's OK."""
+    wait = None
+    try:
+        wait = int(float(retry_after))
+    except (TypeError, ValueError):
+        if retry_after:
+            try:
+                from email.utils import parsedate_to_datetime
+                wait = int(parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except Exception:
+                wait = None
+    _backoff["step"] = min(_backoff["step"] + 1, 5)
+    if wait is None or wait <= 0:
+        wait = min(120 * 2 ** (_backoff["step"] - 1), 1800)
+    _backoff["until"] = time.time() + max(wait, MIN_INTERVAL)
+
+
+def _wait_text():
+    left = max(0, int(_backoff["until"] - time.time()))
+    return f"Next check in about {max(1, round(left / 60))} min." if left else ""
 
 
 def _budget(name):
@@ -160,14 +193,28 @@ def get(store, force=False):
     if mode == "off":
         return {"source": "off", "limits": [], "error": None}
     with _lock:
-        if not force and _cache["data"] and time.time() - _cache["at"] < _ttl():
+        now = time.time()
+        age = now - _cache["at"]
+        fresh = _cache["data"] and age < _ttl()
+        # "force" (Refresh, waking up) may skip the normal wait, but never the
+        # one-minute floor or a back-off Claude asked for.
+        blocked = (_cache["data"] and age < MIN_INTERVAL) or now < _backoff["until"]
+        if (fresh and not force) or (blocked and _cache["data"]):
             out = dict(_cache["data"])
+            if now < _backoff["until"] and out.get("rate_limited"):
+                out["error"] = "Claude asked the monitor to check less often (HTTP 429). " + _wait_text()
         else:
             out = _from_claude() if mode != "manual" else {"source": "manual", "limits": [], "error": None}
-            _cache.update(at=time.time(), data=out)
+            _cache.update(at=now, data=out)
             if out["limits"]:
+                _cache["good"] = (now, out)
                 record(store, out["limits"])
             out = dict(out)
+        # While Claude is refusing, keep showing the last good reading.
+        if not out["limits"] and _cache["good"] and out.get("rate_limited"):
+            good_at, good = _cache["good"]
+            out = dict(good, error=out["error"], stale_since=time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(good_at)))
     if not out["limits"]:
         manual = _from_manual(store)
         if manual:
@@ -225,5 +272,5 @@ def start_polling(store):
                 get(store, force=True)
             except Exception:
                 pass
-            time.sleep(_ttl())
+            time.sleep(max(_ttl(), _backoff["until"] - time.time()))
     threading.Thread(target=loop, daemon=True, name="limits-poll").start()

@@ -53,7 +53,7 @@ default:
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Transcripts the app imports on launch. |
 | `USAGE_MONITOR_VERBOSE` | empty | Set to `1` to log every request. |
 | `USAGE_MONITOR_LIMITS` | `auto` | Plan limits panel: `auto`, `manual` or `off` (see [Plan limits](#plan-limits)). |
-| `USAGE_MONITOR_LIMITS_TTL` | `60` | Seconds between checks of your real limits. |
+| `USAGE_MONITOR_LIMITS_TTL` | `300` | Seconds between checks of your real limits (never less than 60, even on Refresh). After an HTTP 429 the monitor waits as long as Claude's Retry-After says, or backs off from 2 up to 30 minutes, and keeps showing the last reading. |
 | `USAGE_MONITOR_LIMIT_5H`, `USAGE_MONITOR_LIMIT_WEEK` | empty | Optional budgets in estimated API dollars. |
 
 Where `.env` is read from, first match wins per setting:

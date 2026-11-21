@@ -540,7 +540,7 @@ function connect(){
 // The server pings every 15 s: if nothing arrives for 40 s, or the clock jumped
 // (the machine was asleep), reconnect and reload everything.
 let lastTick=Date.now();
-function wake(){connect();limits(true);estAt=0;hook(false);}
+function wake(){connect();limits(false);estAt=0;hook(false);}
 setInterval(()=>{const now=Date.now(),slept=now-lastTick>30e3;lastTick=now;
   if(slept||now-lastSeen>40e3)wake();},5e3);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&Date.now()-lastSeen>20e3)wake();});
@@ -642,7 +642,7 @@ async function limits(force){
     f.className="fill"+(p>=90?" hot":p>=70?" warn":"");f.style.width=Math.min(100,p)+"%";tr.append(f);
     const sub=document.createElement("div");sub.className="sub";sub.textContent=[l.detail,resetText(l.resets_at),pace(l)].filter(Boolean).join(" · ");
     div.append(top,tr,sub);bars.append(div);});
-  err.hidden=!d.error;err.textContent=d.error||"";
+  err.hidden=!d.error;err.textContent=(d.error||"")+(d.stale_since?" Showing the reading from "+new Date(d.stale_since).toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})+".":"");
   if(!d.limits.length&&!d.error){err.hidden=false;err.textContent="No limits to show.";}}catch(e){}}
 limits(false);setInterval(()=>limits(false),60e3);
 document.getElementById("range").onchange=()=>{const v=document.getElementById("range").value;
