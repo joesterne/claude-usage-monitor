@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import env  # noqa: F401  (loads .env settings into os.environ)
+import estimator
+import limits
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -113,6 +115,8 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_events(model);
 CREATE INDEX IF NOT EXISTS idx_usage_received ON usage_events(received_at);
 CREATE INDEX IF NOT EXISTS idx_usage_event_time ON usage_events(event_time);
+-- Every time filter and sort uses this expression, so index it directly.
+CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_events(COALESCE(event_time, received_at));
 """
 
 
@@ -122,61 +126,82 @@ class Store:
         self.lock = threading.Lock()
         self.version = 0                      # bumps on every write; SSE watches it
         self.changed = threading.Condition(self.lock)
+        self._summaries = {}                  # (version, since) -> summary, shared by all clients
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        # WAL + NORMAL sync: writes no longer wait for a full disk flush each
+        # time, and reads never block on them. Safe against app crashes.
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
+    _INSERT = """
+        INSERT INTO usage_events (received_at, event_time, source, session_id,
+            message_id, model, input_tokens, output_tokens,
+            cache_creation_input_tokens, cache_read_input_tokens, cost_usd, raw_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(message_id) DO UPDATE SET
+            input_tokens = MAX(input_tokens, excluded.input_tokens),
+            output_tokens = MAX(output_tokens, excluded.output_tokens),
+            cache_creation_input_tokens = MAX(cache_creation_input_tokens, excluded.cache_creation_input_tokens),
+            cache_read_input_tokens = MAX(cache_read_input_tokens, excluded.cache_read_input_tokens),
+            cost_usd = MAX(cost_usd, excluded.cost_usd)
+        """
+
     def add(self, ev):
-        """Insert one normalized event. If message_id already exists, keep the
-        larger token counts (Claude Code writes a message's usage on several
-        transcript lines as it streams)."""
+        self.add_many([ev])
+
+    def add_many(self, evs):
+        """Insert normalized events in one transaction. If a message_id already
+        exists, keep the larger token counts (Claude Code writes a message's
+        usage on several transcript lines as it streams)."""
+        if not evs:
+            return
+        rows = [(ev["received_at"], ev["event_time"], ev["source"], ev["session_id"],
+                 ev["message_id"], ev["model"], ev["input_tokens"], ev["output_tokens"],
+                 ev["cache_creation_input_tokens"], ev["cache_read_input_tokens"],
+                 ev["cost_usd"], ev["raw_json"]) for ev in evs]
         with self.lock:
-            self.conn.execute(
-                """
-                INSERT INTO usage_events (received_at, event_time, source, session_id,
-                    message_id, model, input_tokens, output_tokens,
-                    cache_creation_input_tokens, cache_read_input_tokens, cost_usd, raw_json)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    input_tokens = MAX(input_tokens, excluded.input_tokens),
-                    output_tokens = MAX(output_tokens, excluded.output_tokens),
-                    cache_creation_input_tokens = MAX(cache_creation_input_tokens, excluded.cache_creation_input_tokens),
-                    cache_read_input_tokens = MAX(cache_read_input_tokens, excluded.cache_read_input_tokens),
-                    cost_usd = MAX(cost_usd, excluded.cost_usd)
-                """,
-                (
-                    ev["received_at"], ev["event_time"], ev["source"], ev["session_id"],
-                    ev["message_id"], ev["model"], ev["input_tokens"], ev["output_tokens"],
-                    ev["cache_creation_input_tokens"], ev["cache_read_input_tokens"],
-                    ev["cost_usd"], ev["raw_json"],
-                ),
-            )
-            self.conn.commit()
+            with self.conn:                   # one commit for the whole batch
+                self.conn.executemany(self._INSERT, rows)
             self.version += 1
+            self._summaries.clear()
             self.changed.notify_all()
 
     def summary(self, since=None):
+        with self.lock:
+            key = (self.version, since)
+            hit = self._summaries.get(key)
+            if hit is not None:
+                return hit
+            out = self._summary_locked(since)
+            if len(self._summaries) > 32:
+                self._summaries.clear()
+            self._summaries[key] = out
+            return out
+
+    def _summary_locked(self, since):
         where, args = "", ()
         if since:
             where, args = "WHERE COALESCE(event_time, received_at) >= ?", (since,)
-        with self.lock:
-            cur = self.conn.cursor()
-            by_model = [dict(r) for r in cur.execute(f"""
-                SELECT COALESCE(model,'unknown') AS model,
-                       COUNT(*) AS requests,
-                       SUM(input_tokens) AS input_tokens,
-                       SUM(output_tokens) AS output_tokens,
-                       SUM(cache_creation_input_tokens) AS cache_creation_input_tokens,
-                       SUM(cache_read_input_tokens) AS cache_read_input_tokens,
-                       SUM(cost_usd) AS cost_usd
-                FROM usage_events {where}
-                GROUP BY model ORDER BY cost_usd DESC, requests DESC""", args)]
-            recent = [dict(r) for r in cur.execute(f"""
-                SELECT COALESCE(event_time, received_at) AS received_at, source, model, input_tokens, output_tokens,
-                       cache_creation_input_tokens, cache_read_input_tokens, cost_usd
-                FROM usage_events {where}
-                ORDER BY COALESCE(event_time, received_at) DESC, id DESC LIMIT 15""", args)]
+        cur = self.conn.cursor()
+        by_model = [dict(r) for r in cur.execute(f"""
+            SELECT COALESCE(model,'unknown') AS model,
+                   COUNT(*) AS requests,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(cache_creation_input_tokens) AS cache_creation_input_tokens,
+                   SUM(cache_read_input_tokens) AS cache_read_input_tokens,
+                   SUM(cost_usd) AS cost_usd
+            FROM usage_events {where}
+            GROUP BY model ORDER BY cost_usd DESC, requests DESC""", args)]
+        recent = [dict(r) for r in cur.execute(f"""
+            SELECT COALESCE(event_time, received_at) AS received_at, source, model, input_tokens, output_tokens,
+                   cache_creation_input_tokens, cache_read_input_tokens, cost_usd
+            FROM usage_events {where}
+            ORDER BY COALESCE(event_time, received_at) DESC, id DESC LIMIT 15""", args)]
         totals = {k: sum((m[k] or 0) for m in by_model) for k in (
             "requests", "input_tokens", "output_tokens",
             "cache_creation_input_tokens", "cache_read_input_tokens", "cost_usd")}
@@ -296,7 +321,11 @@ def default_hook_command():
 class Handler(BaseHTTPRequestHandler):
     store = None         # set in make_server()
     hook_command = None  # command line Claude Code should run as the hook
-    server_version = "ClaudeUsageMonitor/1.0"
+    server_version = "ClaudeUsageMonitor/1.1"
+    # Keep-alive: the dashboard's many small fetches reuse one connection.
+    protocol_version = "HTTP/1.1"
+    SSE_PING = 15        # seconds between keep-alive pings on /events
+    timeout = 120        # close idle kept-alive connections after this long
 
     def log_message(self, fmt, *args):  # quieter console
         if os.environ.get("USAGE_MONITOR_VERBOSE"):
@@ -311,82 +340,89 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj))
+
     def do_GET(self):
         path, _, query = self.path.partition("?")
         params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
         if path == "/":
-            self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
+            self._send(200, DASHBOARD_BYTES, "text/html; charset=utf-8")
         elif path == "/api/summary":
-            self._send(200, json.dumps(self.store.summary(params.get("since"))))
+            self._json(self.store.summary(params.get("since")))
         elif path == "/events":
             self._stream(params.get("since"))
         elif path == "/api/hook":
-            self._send(200, json.dumps({"status": hook_status(self.hook_command)}))
+            self._json({"status": hook_status(self.hook_command)})
         elif path == "/api/estimate":
-            import estimator
-            self._send(200, json.dumps(estimator.estimate(self.store)))
+            self._json(cached_estimate(self.store))
         elif path == "/api/limits":
-            import limits
-            self._send(200, json.dumps(limits.get(self.store, force=params.get("force") == "1")))
+            self._json(limits.get(self.store, force=params.get("force") == "1"))
         elif path == "/health":
-            self._send(200, '{"ok": true}')
+            self._json({"ok": True, "version": self.store.version})
         else:
-            self._send(404, '{"error": "not found"}')
+            self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path.split("?")[0] == "/api/refresh":
-            # Re-scan Claude Code transcripts for anything the hook missed,
-            # then let the dashboard reload. Same header guard as /api/hook.
-            if self.headers.get("X-Usage-Monitor") != "1":
-                return self._send(403, '{"error": "forbidden"}')
-            try:
-                import claude_code_hook
-                host, port = self.server.server_address[:2]
-                n = claude_code_hook.backfill(url=f"http://{host}:{port}/usage")
-                return self._send(200, json.dumps({"imported": n}))
-            except Exception as ex:
-                return self._send(500, json.dumps({"error": str(ex)}))
-        if self.path.split("?")[0] == "/api/hook":
-            # custom header forces a CORS preflight, so other websites can't trigger this
-            if self.headers.get("X-Usage-Monitor") != "1":
-                return self._send(403, '{"error": "forbidden"}')
-            try:
-                install_hook(self.hook_command)
-                return self._send(200, json.dumps({"status": hook_status(self.hook_command)}))
-            except Exception as ex:
-                return self._send(500, json.dumps({"error": str(ex)}))
-        if self.path.split("?")[0] != "/usage":
-            return self._send(404, '{"error": "not found"}')
+        # Always read the body first, so a refused request can't leave bytes
+        # behind on a kept-alive connection.
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            payload = json.loads(self.rfile.read(length) or b"null")
-            events = payload if isinstance(payload, list) else [payload]
-            accepted, errors = 0, []
-            for e in events:
-                try:
-                    self.store.add(normalize(e))
-                    accepted += 1
-                except ValueError as ex:
-                    errors.append(str(ex))
-            self._send(200 if accepted or not errors else 400,
-                       json.dumps({"accepted": accepted, "errors": errors}))
-        except Exception as ex:  # bad JSON etc.
-            self._send(400, json.dumps({"error": str(ex)}))
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length) if length > 0 else b""
+        path = self.path.split("?")[0]
+        if path in ("/api/refresh", "/api/hook"):
+            # custom header forces a CORS preflight, so other websites can't trigger these
+            if self.headers.get("X-Usage-Monitor") != "1":
+                return self._json({"error": "forbidden"}, 403)
+            try:
+                if path == "/api/refresh":
+                    # Re-scan Claude Code transcripts for anything the hook missed.
+                    import claude_code_hook
+                    host, port = self.server.server_address[:2]
+                    return self._json({"imported": claude_code_hook.backfill(url=f"http://{host}:{port}/usage")})
+                install_hook(self.hook_command)
+                return self._json({"status": hook_status(self.hook_command)})
+            except Exception as ex:
+                return self._json({"error": str(ex)}, 500)
+        if path != "/usage":
+            return self._json({"error": "not found"}, 404)
+        try:
+            payload = json.loads(body or b"null")
+        except ValueError as ex:  # bad JSON
+            return self._json({"error": str(ex)}, 400)
+        events = payload if isinstance(payload, list) else [payload]
+        good, errors = [], []
+        for e in events:
+            try:
+                good.append(normalize(e))
+            except ValueError as ex:
+                errors.append(str(ex))
+        try:
+            self.store.add_many(good)
+        except sqlite3.Error as ex:
+            # 503 tells the hook to keep these lines and send them again later.
+            return self._json({"error": f"database busy: {ex}"}, 503)
+        self._json({"accepted": len(good), "errors": errors},
+                   200 if good or not errors else 400)
 
     def _stream(self, since):
         """Server-Sent Events: push a fresh summary whenever data changes."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")   # this response never ends
         self.end_headers()
+        self.close_connection = True
         last = -1
         try:
-            self.wfile.write(b"retry: 3000\n\n")
+            # Tell the browser to retry quickly; the page adds its own back-off.
+            self.wfile.write(b"retry: 2000\n\n")
             while True:
                 with self.store.changed:
                     if self.store.version == last:
-                        self.store.changed.wait(timeout=15)
+                        self.store.changed.wait(timeout=self.SSE_PING)
                     current = self.store.version
                 if current != last:
                     last = current
@@ -399,6 +435,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+
+
+_estimate_cache = {"key": None, "data": None}
+_estimate_lock = threading.Lock()
+
+
+def cached_estimate(store):
+    """The estimate only changes when new usage arrives or the minute rolls
+    over, so compute it once per (data version, minute)."""
+    key = (store.version, int(time.time() // 60))
+    with _estimate_lock:
+        if _estimate_cache["key"] != key:
+            _estimate_cache.update(key=key, data=estimator.estimate(store))
+        return _estimate_cache["data"]
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +480,7 @@ canvas{width:200px;height:200px}.legend{list-style:none;margin:0;padding:0;font-
 .tbl{margin-top:10px;overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
 th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}th{color:var(--muted);font-weight:500}
-.empty{color:var(--muted);padding:30px 0;text-align:center}
+.empty{color:var(--muted);padding:30px 0;text-align:center}.conn{font-size:12px;font-weight:400;color:var(--muted);margin-left:6px}
 .tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .ghost{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
 .ghost:disabled{opacity:.6;cursor:default}
@@ -454,7 +504,7 @@ font-size:12px;color:var(--muted);margin:14px 0 4px}.histhead i{display:inline-b
 .est canvas{width:100%;height:110px;display:block}.est .note{color:var(--muted);font-size:12px;margin-top:6px}
 .hookbar button{background:#d97757;color:#fff;border:0;border-radius:6px;padding:7px 14px;font:inherit;cursor:pointer}
 </style></head><body><main>
-<header><h1><span id="dot" class="dot"></span>Claude Usage Monitor</h1>
+<header><h1><span id="dot" class="dot"></span>Claude Usage Monitor <small id="conn" class="conn" hidden></small></h1>
 <div class="tools"><button id="refresh" class="ghost" title="Import any new Claude Code usage and reload the charts">&#x21bb; Refresh</button>
 <label>Range <select id="range"><option value="">All time</option><option value="1">Last hour</option>
 <option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option></select></label></div></header>
@@ -524,26 +574,39 @@ function render(d){
     [when(r.received_at),short(r.model),fmt(r.input_tokens),fmt(r.output_tokens),
      fmt(r.cache_creation_input_tokens),fmt(r.cache_read_input_tokens),usd(r.cost_usd)]
      .forEach((v,i)=>{const td=document.createElement("td");td.textContent=v;if(!i)td.style.whiteSpace="nowrap";tr.appendChild(td);});tb.appendChild(tr);});}
-let es;
-let lastSeen=0,retryTimer=null;
+let es,lastSeen=0,retryTimer=null,fails=0,wasDown=false,pending=null;
+// Live connection with automatic reconnect: on any drop, try again after
+// 1, 2, 4 ... up to 30 s (with jitter), and reload every panel once it's back.
+function status(live,text){const dot=document.getElementById("dot");dot.classList.toggle("live",live);
+  const c=document.getElementById("conn");c.textContent=text||"";c.hidden=!text;}
 function connect(){
-  clearTimeout(retryTimer);if(es)es.close();const h=document.getElementById("range").value;
+  clearTimeout(retryTimer);retryTimer=null;if(es)es.close();const h=document.getElementById("range").value;
   const q=h?"?since="+encodeURIComponent(new Date(Date.now()-h*3600e3).toISOString().slice(0,19)):"";
-  es=new EventSource("/events"+q);const dot=document.getElementById("dot");lastSeen=Date.now();
-  es.onopen=()=>{lastSeen=Date.now();dot.classList.add("live");};
-  es.onerror=()=>{dot.classList.remove("live");
-    // A closed stream is never retried by the browser; retry it ourselves.
-    if(es.readyState===2){clearTimeout(retryTimer);retryTimer=setTimeout(connect,3000);}};
-  es.addEventListener("ping",()=>{lastSeen=Date.now();dot.classList.add("live");});
-  es.onmessage=e=>{lastSeen=Date.now();dot.classList.add("live");render(JSON.parse(e.data));};}
+  const me=es=new EventSource("/events"+q);lastSeen=Date.now();
+  const alive=()=>{if(me!==es)return;lastSeen=Date.now();
+    if(fails||wasDown){fails=0;if(wasDown){wasDown=false;resync();}}status(true,"");};
+  me.onopen=alive;
+  me.onerror=()=>{if(me!==es)return;me.close();scheduleReconnect();};
+  me.addEventListener("ping",alive);
+  me.onmessage=e=>{alive();const d=JSON.parse(e.data);
+    // Don't draw while the window is hidden; draw the latest once it's shown.
+    if(document.hidden){pending=d;}else{pending=null;render(d);}};}
+function scheduleReconnect(){if(retryTimer)return;wasDown=true;
+  const wait=Math.min(30e3,1e3*2**Math.min(fails,5))*(0.8+Math.random()*0.4);fails++;
+  let left=Math.ceil(wait/1e3);status(false,`Reconnecting in ${left}s…`);
+  const tick=setInterval(()=>{left--;if(left>0&&retryTimer)status(false,`Reconnecting in ${left}s…`);else clearInterval(tick);},1e3);
+  retryTimer=setTimeout(()=>{retryTimer=null;status(false,"Reconnecting…");connect();},wait);}
+function resync(){limits(false);estAt=0;hook(false);}
 // After the Mac sleeps, the live connection can be left half-dead with no error.
 // The server pings every 15 s: if nothing arrives for 40 s, or the clock jumped
-// (the machine was asleep), reconnect and reload everything.
+// (the machine was asleep), reconnect at once and reload everything.
 let lastTick=Date.now();
-function wake(){connect();limits(false);estAt=0;hook(false);}
+function wake(){fails=0;wasDown=true;connect();}
 setInterval(()=>{const now=Date.now(),slept=now-lastTick>30e3;lastTick=now;
-  if(slept||now-lastSeen>40e3)wake();},5e3);
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&Date.now()-lastSeen>20e3)wake();});
+  if(slept||(!retryTimer&&now-lastSeen>40e3))wake();},5e3);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)return;
+  if(pending){const d=pending;pending=null;render(d);}
+  if(Date.now()-lastSeen>20e3)wake();});
 window.addEventListener("focus",()=>{if(Date.now()-lastSeen>20e3)wake();});
 window.addEventListener("online",wake);
 async function hook(post){
@@ -647,19 +710,36 @@ async function limits(force){
 limits(false);setInterval(()=>limits(false),60e3);
 document.getElementById("range").onchange=()=>{const v=document.getElementById("range").value;
   if(v==="168"||v===""){document.getElementById("est-basis").value=v==="168"?"0":"1";drawEst();}connect();};connect();
-setInterval(connect,5*60e3); // refresh the time window now and then
+setInterval(()=>{if(!retryTimer)connect();},5*60e3); // refresh the time window now and then
 </script></body></html>
 """
+DASHBOARD_BYTES = DASHBOARD_HTML.encode()
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def post(url, payload):
+    import claude_code_hook
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as r:
+    with claude_code_hook._opener(url).open(req, timeout=5) as r:
         return r.read().decode()
+
+
+def catch_up_later(url, delay=1.0):
+    """Import Claude Code usage that arrived while the monitor was closed
+    (the hook couldn't reach it then). Runs in the background."""
+    def run():
+        time.sleep(delay)
+        try:
+            import claude_code_hook
+            n = claude_code_hook.backfill(url=url)
+            if n:
+                print(f"Imported {n} usage records from Claude Code transcripts")
+        except Exception as ex:
+            print("Catch-up skipped:", ex)
+    threading.Thread(target=run, daemon=True, name="catch-up").start()
 
 
 def make_server(host, port, db, hook_command=None):
@@ -667,7 +747,6 @@ def make_server(host, port, db, hook_command=None):
     Handler.hook_command = hook_command or default_hook_command()
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
-    import limits
     limits.start_polling(Handler.store)
     return httpd
 
@@ -711,6 +790,7 @@ def main(argv=None):
     print(f"  POST usage to  http://{args.host}:{args.port}/usage")
     print(f"  SQLite log at  {args.db}")
     print("  Ctrl+C to stop")
+    catch_up_later(url)   # anything Claude Code logged while we were closed
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

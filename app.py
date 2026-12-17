@@ -17,10 +17,11 @@ Data lives in ~/Library/Application Support/Claude Usage Monitor/usage.db on
 macOS (~/.claude-usage-monitor/usage.db elsewhere).
 """
 
+import errno
 import os
 import sys
 import threading
-import urllib.request
+import time
 import webbrowser
 
 import env  # noqa: F401  (loads .env settings into os.environ)
@@ -50,10 +51,25 @@ def hook_command():
 
 def already_running():
     try:
-        with urllib.request.urlopen(URL + "/health", timeout=1) as r:
+        with claude_code_hook._opener(URL).open(URL + "/health", timeout=1) as r:
             return r.status == 200
     except Exception:
         return False
+
+
+def start_server(db, attempts=10):
+    """Bind the port, waiting a few seconds if a previous copy of the app is
+    still shutting down and holding it. Returns the server, or None if another
+    running monitor answered in the meantime."""
+    for i in range(attempts):
+        try:
+            return usage_monitor.make_server(HOST, PORT, db, hook_command=hook_command())
+        except OSError as ex:
+            if ex.errno != errno.EADDRINUSE or i == attempts - 1:
+                raise
+            if already_running():
+                return None
+            time.sleep(0.5)
 
 
 def open_window():
@@ -86,17 +102,12 @@ def main():
             os.remove(claude_code_hook.STATE_FILE)
         except OSError:
             pass
-    httpd = usage_monitor.make_server(HOST, PORT, db,
-                                      hook_command=hook_command())
+    httpd = start_server(db)
+    if httpd is None:                          # another copy won the race
+        open_window()
+        return
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-
-    def catch_up():
-        try:
-            n = claude_code_hook.backfill(url=URL + "/usage")
-            print(f"Imported {n} usage records from Claude Code transcripts")
-        except Exception as ex:
-            print("Backfill skipped:", ex)
-    threading.Thread(target=catch_up, daemon=True).start()
+    usage_monitor.catch_up_later(URL + "/usage", delay=0)
 
     try:
         open_window()
