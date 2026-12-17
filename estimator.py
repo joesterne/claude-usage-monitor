@@ -92,9 +92,10 @@ def estimate(store, now=None):
         d = (local_now - timedelta(days=i)).date()
         days.append({"date": d.isoformat(), "cost_usd": 0.0, "output_tokens": 0, "requests": 0})
     index = {d["date"]: d for d in days}
-    tz = local_now.tzinfo
     for t, r in rows:
-        d = index.get(t.astimezone(tz).date().isoformat())
+        # astimezone() with no argument applies the offset in force at that
+        # moment (DST included), not today's offset.
+        d = index.get(t.astimezone().date().isoformat())
         if d:
             d["cost_usd"] += r["cost_usd"] or 0
             d["output_tokens"] += r["output_tokens"] or 0
