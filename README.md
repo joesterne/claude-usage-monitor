@@ -304,3 +304,14 @@ The server listens on `127.0.0.1` only, so nothing else on your network can reac
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Sidebar pane in the Claude desktop app
+
+`usage-sidebar/` is a Claude Code mod that shows your plan limits and today's spend in a pane beside the chat. Install it once from a terminal on the Mac that runs the monitor:
+
+```sh
+claude plugin marketplace add "$PWD/usage-sidebar"
+claude plugin install usage-sidebar@claude-usage-monitor --scope user
+```
+
+It loads in local Claude Code sessions (desktop app Code tab and terminal). `/usage-pane` reopens it.
