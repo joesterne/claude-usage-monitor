@@ -40,6 +40,13 @@ LABELS = {
     "seven_day_oauth_apps": "This week, apps",
 }
 _cache = {"at": 0.0, "data": None, "good": None}
+# After a network failure (offline, Wi-Fi still waking up) try again after a
+# minute instead of waiting the full TTL, so the panel reconnects by itself.
+RETRY_AFTER_ERROR = 60
+# Reading the Keychain starts a subprocess; keep the token in memory for a
+# while and drop it as soon as Claude says it's no longer valid.
+TOKEN_TTL = 600
+_token = {"value": None, "at": 0.0}
 # Never call Claude more often than this, whatever asks (page loads, Refresh,
 # waking from sleep). After an HTTP 429 we wait as long as Retry-After says,
 # or back off exponentially (2, 4, 8 ... up to 30 minutes) when it doesn't.
@@ -69,7 +76,21 @@ def _token_from(blob):
 
 
 def oauth_token():
-    """Claude Code's stored sign-in token, or None. Never logged."""
+    """Claude Code's stored sign-in token, or None. Never logged. Cached in
+    memory for TOKEN_TTL seconds."""
+    now = time.time()
+    if _token["value"] and now - _token["at"] < TOKEN_TTL:
+        return _token["value"]
+    tok = _read_token()
+    _token.update(value=tok, at=now)
+    return tok
+
+
+def _forget_token():
+    _token.update(value=None, at=0.0)
+
+
+def _read_token():
     if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         return os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
     if sys.platform == "darwin":
@@ -131,11 +152,15 @@ def _from_claude():
             _note_429(e.headers.get("Retry-After"))
             return {"source": "claude", "limits": [], "rate_limited": True,
                     "error": "Claude asked the monitor to check less often (HTTP 429). " + _wait_text()}
-        msg = ("Your Claude Code sign-in has expired. Run Claude Code once to renew it."
-               if e.code in (401, 403) else f"Claude's usage service returned HTTP {e.code}.")
-        return {"source": "claude", "limits": [], "error": msg}
+        if e.code in (401, 403):
+            _forget_token()   # Claude Code may have renewed it; re-read next time
+            return {"source": "claude", "limits": [], "retry_soon": True,
+                    "error": "Your Claude Code sign-in has expired. Run Claude Code once to renew it."}
+        return {"source": "claude", "limits": [], "retry_soon": e.code >= 500,
+                "error": f"Claude's usage service returned HTTP {e.code}."}
     except Exception as e:
-        return {"source": "claude", "limits": [], "error": f"Couldn't reach Claude's usage service ({e.__class__.__name__})."}
+        return {"source": "claude", "limits": [], "retry_soon": True,
+                "error": f"Couldn't reach Claude's usage service ({e.__class__.__name__}). Retrying shortly."}
     _backoff.update(until=0.0, step=0)
     bars = parse(data)
     return {"source": "claude", "limits": bars,
@@ -195,7 +220,8 @@ def get(store, force=False):
     with _lock:
         now = time.time()
         age = now - _cache["at"]
-        fresh = _cache["data"] and age < _ttl()
+        data = _cache["data"]
+        fresh = data and age < (RETRY_AFTER_ERROR if data.get("retry_soon") else _ttl())
         # "force" (Refresh, waking up) may skip the normal wait, but never the
         # one-minute floor or a back-off Claude asked for.
         blocked = (_cache["data"] and age < MIN_INTERVAL) or now < _backoff["until"]
@@ -210,8 +236,8 @@ def get(store, force=False):
                 _cache["good"] = (now, out)
                 record(store, out["limits"])
             out = dict(out)
-        # While Claude is refusing, keep showing the last good reading.
-        if not out["limits"] and _cache["good"] and out.get("rate_limited"):
+        # While Claude is refusing or out of reach, keep showing the last good reading.
+        if not out["limits"] and _cache["good"] and (out.get("rate_limited") or out.get("retry_soon")):
             good_at, good = _cache["good"]
             out = dict(good, error=out["error"], stale_since=time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime(good_at)))
@@ -231,22 +257,38 @@ SNAP_SCHEMA = """CREATE TABLE IF NOT EXISTS limit_snapshots (
 CREATE INDEX IF NOT EXISTS idx_limit_snapshots_at ON limit_snapshots(at);"""
 
 
+def _ensure_schema(store):
+    """Create the snapshots table once per store, not on every call
+    (executescript also forces a commit)."""
+    if not getattr(store, "_snapshots_ready", False):
+        store.conn.executescript(SNAP_SCHEMA)
+        store._snapshots_ready = True
+
+
+_history = {"key": None, "data": None}
+
+
 def record(store, bars):
     """Save one reading of each window (account-wide usage over time)."""
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with store.lock:
-        store.conn.executescript(SNAP_SCHEMA)
-        store.conn.executemany(
-            "INSERT INTO limit_snapshots (at, key, percent, resets_at) VALUES (?,?,?,?)",
-            [(at, b["key"], b["percent"], b.get("resets_at")) for b in bars])
-        store.conn.commit()
+        _ensure_schema(store)
+        with store.conn:
+            store.conn.executemany(
+                "INSERT INTO limit_snapshots (at, key, percent, resets_at) VALUES (?,?,?,?)",
+                [(at, b["key"], b["percent"], b.get("resets_at")) for b in bars])
+    _history["key"] = None
 
 
 def history(store, days=7):
-    """Readings from the last `days`, at most one per window per 10 minutes."""
+    """Readings from the last `days`, at most one per window per 10 minutes.
+    Recomputed only after a new reading or when the minute changes."""
+    key = (id(store), days, int(time.time() // 60))
+    if _history["key"] == key:
+        return _history["data"]
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
     with store.lock:
-        store.conn.executescript(SNAP_SCHEMA)
+        _ensure_schema(store)
         rows = store.conn.execute(
             "SELECT at, key, percent FROM limit_snapshots WHERE at >= ? ORDER BY at", (since,)).fetchall()
     out, last = {}, {}
@@ -257,6 +299,7 @@ def history(store, days=7):
             continue
         last[key] = bucket
         out.setdefault(key, []).append([at, pct])
+    _history.update(key=key, data=out)
     return out
 
 
@@ -272,5 +315,20 @@ def start_polling(store):
                 get(store, force=True)
             except Exception:
                 pass
-            time.sleep(max(_ttl(), _backoff["until"] - time.time()))
+            wait = RETRY_AFTER_ERROR if (_cache["data"] or {}).get("retry_soon") else _ttl()
+            _sleep_aware(max(wait, _backoff["until"] - time.time()))
     threading.Thread(target=loop, daemon=True, name="limits-poll").start()
+
+
+def _sleep_aware(seconds, step=15):
+    """Sleep in short steps and return early if the wall clock jumps (the Mac
+    was asleep), so the first check after waking isn't minutes late."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        before = time.time()
+        time.sleep(min(step, left))
+        if time.time() - before > min(step, left) + 30:
+            return

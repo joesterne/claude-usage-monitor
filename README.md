@@ -114,6 +114,7 @@ python3 usage_monitor.py
 ```
 
 Open **http://127.0.0.1:8765** in your browser. Leave the terminal running.
+On start it also imports any Claude Code usage logged while it was closed.
 
 Try it with fake data (in a second terminal):
 
@@ -156,8 +157,10 @@ to the monitor. Add this to `~/.claude/settings.json` (merge it into any
 - `SubagentStop` picks up subagent work.
 
 Restart Claude Code (or run `/hooks` to check it loaded). The hook always exits
-0, so it never interrupts Claude Code. If the monitor isn't running, it keeps
-its place and sends the backlog next time. Its bookmark file is
+0, so it never interrupts Claude Code. If the monitor is restarting, the hook
+retries for well under a second. If it isn't running, the hook keeps its place,
+stops retrying for a minute so Claude Code isn't slowed down, and sends the
+backlog on the next run after the monitor is back. Its bookmark file is
 `~/.claude-usage-monitor/offsets.json`.
 
 Claude Code writes a message's usage on several transcript lines while it
@@ -205,7 +208,12 @@ python3 usage_monitor.py send --model claude-sonnet-5-5 --input 800 --output 200
 - Three pie charts: tokens by model, tokens by type (input / output / cache write / cache read), estimated cost by model.
 - The 15 latest events.
 - A range picker: last hour, 24 hours, 7 days, or all time.
-- The green dot means the live connection is up.
+- The green dot means the live connection is up. If the monitor stops or the
+  Mac sleeps, the page shows "Reconnecting in Ns…" and tries again by itself
+  (1, 2, 4 ... up to 30 seconds apart), then reloads every panel once it's back.
+- Plan limits recover on their own too: after a network error the monitor
+  checks again a minute later instead of waiting the full interval, and keeps
+  showing the last good reading meanwhile.
 - **Refresh** re-scans your Claude Code transcripts for anything the hook missed
   (for example sessions that ran while the monitor was closed) and reloads the charts.
 

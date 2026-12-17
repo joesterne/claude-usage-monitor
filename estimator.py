@@ -24,12 +24,19 @@ def _parse(ts):
 
 
 def _rows(store, since_utc):
+    """(time, values) pairs since `since_utc`, timestamps parsed once."""
     with store.lock:
-        return store.conn.execute(
+        raw = store.conn.execute(
             """SELECT COALESCE(event_time, received_at) AS t, input_tokens, output_tokens,
                       cache_creation_input_tokens, cache_read_input_tokens, cost_usd
                FROM usage_events WHERE COALESCE(event_time, received_at) >= ?""",
             (since_utc.strftime("%Y-%m-%dT%H:%M:%S"),)).fetchall()
+    rows = []
+    for r in raw:
+        t = _parse(r[0])
+        if t is not None:
+            rows.append((t, r))
+    return rows
 
 
 def _first(store):
@@ -41,9 +48,8 @@ def _first(store):
 
 def _sum(rows, since):
     tot = dict.fromkeys(FIELDS, 0)
-    for r in rows:
-        t = _parse(r["t"])
-        if t is None or t < since:
+    for t, r in rows:
+        if t < since:
             continue
         tot["requests"] += 1
         for k in FIELDS[1:]:
@@ -54,16 +60,17 @@ def _sum(rows, since):
 def estimate(store, now=None):
     now = now or datetime.now(timezone.utc)
     local_now = now.astimezone()
-    rows = _rows(store, now - timedelta(days=31))
+    # The month never starts more than 31 days back, so one query covers
+    # both the 7/30-day bases and the calendar month.
+    month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    rows = _rows(store, min(now - timedelta(days=31), month_start.astimezone(timezone.utc)))
     first = _first(store)
     history_days = (now - first).total_seconds() / 86400 if first else 0
 
     # Calendar month in local time.
-    month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     next_month = (month_start + timedelta(days=32)).replace(day=1)
     days_left = (next_month - local_now).total_seconds() / 86400
-    month_rows = _rows(store, month_start.astimezone(timezone.utc))
-    month_to_date = _sum(month_rows, month_start.astimezone(timezone.utc))
+    month_to_date = _sum(rows, month_start.astimezone(timezone.utc))
 
     bases = []
     for window, label in ((7, "Last 7 days"), (30, "Last 30 days")):
@@ -85,11 +92,9 @@ def estimate(store, now=None):
         d = (local_now - timedelta(days=i)).date()
         days.append({"date": d.isoformat(), "cost_usd": 0.0, "output_tokens": 0, "requests": 0})
     index = {d["date"]: d for d in days}
-    for r in rows:
-        t = _parse(r["t"])
-        if t is None:
-            continue
-        d = index.get(t.astimezone().date().isoformat())
+    tz = local_now.tzinfo
+    for t, r in rows:
+        d = index.get(t.astimezone(tz).date().isoformat())
         if d:
             d["cost_usd"] += r["cost_usd"] or 0
             d["output_tokens"] += r["output_tokens"] or 0
