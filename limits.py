@@ -283,8 +283,8 @@ def record(store, bars):
 def history(store, days=7):
     """Readings from the last `days`, at most one per window per 10 minutes.
     Recomputed only after a new reading or when the minute changes."""
-    key = (id(store), days, int(time.time() // 60))
-    if _history["key"] == key:
+    cache_key = (id(store), days, int(time.time() // 60))
+    if _history["key"] == cache_key:
         return _history["data"]
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
     with store.lock:
@@ -299,7 +299,7 @@ def history(store, days=7):
             continue
         last[key] = bucket
         out.setdefault(key, []).append([at, pct])
-    _history.update(key=key, data=out)
+    _history.update(key=cache_key, data=out)
     return out
 
 
