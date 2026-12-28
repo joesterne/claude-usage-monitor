@@ -1,0 +1,5 @@
+{
+  "name": "claude-usage-monitor",
+  "owner": { "name": "joesterne" },
+  "plugins": [{ "name": "usage-sidebar", "source": "./" }]
+}
